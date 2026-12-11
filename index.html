@@ -1111,6 +1111,79 @@ html, body {
     font-size: 11px;
     padding: 5px 11px;
   }
+
+  .zoom-controls {
+    right: 8px;
+    top: 44%;
+  }
+
+  .zoom-btn {
+    width: 34px;
+    height: 34px;
+    font-size: 18px;
+  }
+}
+
+/* --- Multi-Touch Safe +/- Camera Zoom Pill --- */
+.zoom-controls {
+  position: fixed;
+  right: 14px;
+  top: 46%;
+  transform: translateY(-50%);
+  z-index: 16;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border-radius: 999px;
+  background: rgba(10, 17, 28, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.zoom-btn {
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(30, 46, 70, 0.72);
+  color: #e2e8f0;
+  font-size: 17px;
+  font-weight: 700;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  touch-action: none;
+  transition: background 0.12s ease, transform 0.08s ease;
+}
+
+.zoom-btn:active {
+  transform: scale(0.92);
+  background: rgba(56, 189, 248, 0.35);
+}
+
+.zoom-readout {
+  min-width: 32px;
+  padding: 2px 3px;
+  border: 0;
+  background: transparent;
+  color: #94a3b8;
+  font-family: 'JetBrains Mono', 'SF Mono', monospace;
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+  touch-action: none;
+}
+
+.zoom-readout.is-custom {
+  color: #38bdf8;
 }
 </style>
 
@@ -5555,87 +5628,190 @@ html, body {
   }
 
   // ---------------------------------------------------------------------------
-  // 2. MULTI-ANCHOR ELASTIC CAMERA & PORTRAIT ZOOM MATH
+  // 2. CONFIG-DRIVEN FUNCTIONAL CAMERA & DYNAMIC ZOOM ENGINE
   // ---------------------------------------------------------------------------
 
-  function computeDynamicZoom(state, viewW, viewH, smoothedDensity) {
-    const w = viewW || 1280;
-    const h = viewH || 720;
-    const camZoomMult = (state && state.camera && typeof state.camera.zoom === 'number' && state.camera.zoom > 0)
-      ? state.camera.zoom : 1;
-    const isPortrait = (w < 640 && w < h);
-    const isTitle = !state || state.phase === 'title' || state.mode === 'title' || state.status === 'title';
-
-    // Near (early manual scavenging & fighting) vs Far (late automated fortress & massive swarm)
-    let nearZoom;
-    let farZoom;
-    if (isPortrait) {
-      // On 390x844 mobile: starts zoomed IN (~0.78) so hero, bugs & blue ores are large and easy to pick up,
-      // then smoothly pulls back toward ~0.46 as outer-ring automation & swarm density expand.
-      nearZoom = clamp(w / 500, 0.72, 0.92);
-      farZoom = clamp(w / 860, 0.44, 0.62);
-    } else {
-      const minDim = Math.min(w, h);
-      nearZoom = clamp(minDim / 640, 0.76, 1.38);
-      farZoom = clamp(minDim / 880, 0.56, 1.04);
+  const CAMERA_CURVES = {
+    linear: function (x) { return clamp(x, 0, 1); },
+    smoothstep: function (x) {
+      const t = clamp(x, 0, 1);
+      return t * t * (3 - 2 * t);
+    },
+    easeOutQuad: function (x) {
+      const t = clamp(x, 0, 1);
+      return 1 - (1 - t) * (1 - t);
     }
+  };
 
-    if (isTitle) {
-      const titleZoom = lerp(nearZoom, farZoom, 0.35);
-      return clamp(titleZoom * camZoomMult, 0.42, 1.40);
-    }
-
-    // Factor 1: Game stage & actual built-defense expansion (inner vs outer ring)
-    const t = (state && typeof state.time === 'number') ? state.time : 0;
-    const slots = (state && state.buildSlots) || null;
-    let builtCount = 0;
-    let outerBuilt = 0;
-    if (slots) {
-      for (let i = 0; i < slots.length; i++) {
-        const s = slots[i];
-        if (s && s.type) {
-          builtCount++;
-          if (s.ring === 1 || Math.hypot(s.x || 0, s.y || 0) > 230) outerBuilt++;
+  const CAMERA_CONFIG = {
+    viewport: {
+      portraitMaxWidth: 640,
+      // World-unit horizontal/min-axis span visible across the viewport (near = early pickup, far = full fortress)
+      portrait: { nearWorldSpan: 500, farWorldSpan: 860, nearClamp: [0.72, 0.94], farClamp: [0.44, 0.62] },
+      landscape: { nearWorldSpan: 640, farWorldSpan: 880, nearClamp: [0.76, 1.38], farClamp: [0.56, 1.04] },
+      titleBlend: 0.35,
+      globalClamp: [0.34, 1.95]
+    },
+    userZoom: {
+      min: 0.65,
+      max: 1.55,
+      step: 0.14,
+      wheelStep: 0.08,
+      defaultMult: 1.0
+    },
+    drivers: {
+      stage: {
+        weight: 0.76,
+        timeStartSec: 25,
+        timeSpanSec: 680,
+        innerTargetCount: 8,
+        outerTargetCount: 4,
+        outerRadiusThreshold: 230,
+        innerBuildShare: 0.55,
+        outerBuildShare: 0.45,
+        buildBlend: 0.78,
+        timeBlend: 0.22,
+        tierScale: 0.65,
+        maxBaseTier: 4,
+        curve: CAMERA_CURVES.linear,
+        evaluate: function (state, cfg) {
+          const t = (state && typeof state.time === 'number') ? state.time : 0;
+          const slots = (state && state.buildSlots) || null;
+          let builtCount = 0;
+          let outerBuilt = 0;
+          if (slots) {
+            for (let i = 0; i < slots.length; i++) {
+              const s = slots[i];
+              if (s && s.type) {
+                builtCount++;
+                if (s.ring === 1 || Math.hypot(s.x || 0, s.y || 0) > cfg.outerRadiusThreshold) outerBuilt++;
+              }
+            }
+          }
+          const baseTier = (state && state.base && state.base.tier) ? state.base.tier : 0;
+          const timeProg = clamp((t - cfg.timeStartSec) / Math.max(1, cfg.timeSpanSec), 0, 1);
+          const buildProg = clamp(builtCount / Math.max(1, cfg.innerTargetCount), 0, 1) * cfg.innerBuildShare +
+                            clamp(outerBuilt / Math.max(1, cfg.outerTargetCount), 0, 1) * cfg.outerBuildShare;
+          const tierProg = clamp(baseTier / Math.max(1, cfg.maxBaseTier), 0, 1);
+          const raw = Math.max(buildProg * cfg.buildBlend + timeProg * cfg.timeBlend, tierProg * cfg.tierScale);
+          return typeof cfg.curve === 'function' ? cfg.curve(raw) : clamp(raw, 0, 1);
+        }
+      },
+      density: {
+        weight: 0.28,
+        minEnemies: 10,
+        maxEnemies: 115,
+        curve: CAMERA_CURVES.smoothstep,
+        evaluate: function (effEnemies, cfg) {
+          const span = Math.max(1, cfg.maxEnemies - cfg.minEnemies);
+          const raw = clamp((effEnemies - cfg.minEnemies) / span, 0, 1);
+          return typeof cfg.curve === 'function' ? cfg.curve(raw) : raw;
+        }
+      },
+      pacing: {
+        activeTrialBias: 0.16,
+        telegraphBias: 0.08,
+        respiteBias: -0.09,
+        evaluate: function (state, cfg) {
+          const tr = state && state.trial;
+          if (tr && tr.active) return cfg.activeTrialBias;
+          const pc = state && state.pacing;
+          if (!pc) return 0;
+          if (pc.phase === 'telegraph' && pc.telegraphTimer > 0) return cfg.telegraphBias;
+          if (pc.phase === 'respite' && pc.respiteTimer > 0) return cfg.respiteBias;
+          return 0;
         }
       }
+    },
+    damping: {
+      densityRiseRate: 2.2,
+      densityFallRate: 0.65,
+      zoomOutRate: 2.4,
+      zoomInRate: 0.95,
+      hysteresisBand: 0.008,
+      posRate: 7.8,
+      snapDist: 420
+    },
+    lookAhead: {
+      tetherNear: 0.76,
+      tetherFar: 0.90,
+      tetherStartDist: 220,
+      tetherSpanDist: 520,
+      dashDist: 85,
+      moveMinDist: 55,
+      moveMaxDist: 74,
+      trialPull: 54,
+      telegraphPull: 44
+    },
+    oreReadability: {
+      refZoom: 0.84,
+      minRefZoom: 0.44,
+      maxScaleBoost: 1.24,
+      baseScale: 1.06,
+      richScale: 1.30,
+      richThreshold: 15
     }
-    const baseTier = (state && state.base && state.base.tier) ? state.base.tier : 0;
-    const timeProg = clamp((t - 25) / 680, 0, 1);
-    const buildProg = clamp(builtCount / 8, 0, 1) * 0.55 + clamp(outerBuilt / 4, 0, 1) * 0.45;
-    const tierProg = clamp(baseTier / 4, 0, 1);
-    const stageProg = clamp(Math.max(buildProg * 0.78 + timeProg * 0.22, tierProg * 0.65), 0, 1);
+  };
 
-    // Factor 2: Live monster density (smoothed with asymmetric hysteresis to avoid jitter)
+  function mergeCameraConfig(target, patch) {
+    if (!patch || typeof patch !== 'object') return target;
+    const keys = Object.keys(patch);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const v = patch[k];
+      if (v && typeof v === 'object' && !Array.isArray(v) && typeof v !== 'function' &&
+          target[k] && typeof target[k] === 'object' && !Array.isArray(target[k])) {
+        mergeCameraConfig(target[k], v);
+      } else if (v !== undefined) {
+        target[k] = v;
+      }
+    }
+    return target;
+  }
+
+  function computeDynamicZoom(state, viewW, viewH, smoothedDensity, cfgOverride) {
+    const cfg = cfgOverride || CAMERA_CONFIG;
+    const vp = cfg.viewport;
+    const w = viewW || 1280;
+    const h = viewH || 720;
+    const uCfg = cfg.userZoom;
+    const rawUserMult = (state && state.camera && typeof state.camera.zoom === 'number' && state.camera.zoom > 0)
+      ? state.camera.zoom : uCfg.defaultMult;
+    const camZoomMult = clamp(rawUserMult, uCfg.min, uCfg.max);
+    const isPortrait = (w < vp.portraitMaxWidth && w < h);
+    const isTitle = !state || state.phase === 'title' || state.mode === 'title' || state.status === 'title';
+
+    const modeVp = isPortrait ? vp.portrait : vp.landscape;
+    const refPx = isPortrait ? w : Math.min(w, h);
+    const nearZoom = clamp(refPx / modeVp.nearWorldSpan, modeVp.nearClamp[0], modeVp.nearClamp[1]);
+    const farZoom = clamp(refPx / modeVp.farWorldSpan, modeVp.farClamp[0], modeVp.farClamp[1]);
+
+    if (isTitle) {
+      const titleZoom = lerp(nearZoom, farZoom, vp.titleBlend);
+      return clamp(titleZoom * camZoomMult, vp.globalClamp[0], vp.globalClamp[1]);
+    }
+
+    const drv = cfg.drivers;
+    const stageProg = drv.stage.evaluate(state, drv.stage);
     const rawEnemies = (state && state.enemies && typeof state.enemies.count === 'number')
       ? state.enemies.count : 0;
     const effEnemies = (typeof smoothedDensity === 'number' && smoothedDensity >= 0) ? smoothedDensity : rawEnemies;
-    const dNorm = clamp((effEnemies - 10) / 105, 0, 1);
-    const densityProg = dNorm * dNorm * (3 - 2 * dNorm); // smoothstep
+    const densityProg = drv.density.evaluate(effEnemies, drv.density);
+    const pacingBias = drv.pacing.evaluate(state, drv.pacing);
 
-    // Factor 3: Active trial / telegraph / respite pacing bias
-    let pacingBias = 0;
-    const tr = state && state.trial;
-    if (tr && tr.active) {
-      pacingBias = 0.16;
-    } else if (state && state.pacing) {
-      if (state.pacing.phase === 'telegraph' && state.pacing.telegraphTimer > 0) pacingBias = 0.08;
-      else if (state.pacing.phase === 'respite' && state.pacing.respiteTimer > 0) pacingBias = -0.09;
-    }
-
-    // Combine smoothly: early game stays tightly zoomed-in for crisp manual combat & ore pickup
-    const zoomOutRatio = clamp(stageProg * 0.76 + densityProg * 0.28 + pacingBias, 0, 1);
-    const baseZoom = lerp(nearZoom, farZoom, zoomOutRatio);
-    return clamp(baseZoom * camZoomMult, 0.42, 1.42);
+    const zoomOutRatio = clamp(stageProg * drv.stage.weight + densityProg * drv.density.weight + pacingBias, 0, 1);
+    const autoZoom = lerp(nearZoom, farZoom, zoomOutRatio);
+    return clamp(autoZoom * camZoomMult, vp.globalClamp[0], vp.globalClamp[1]);
   }
 
   function computeBaseZoom(state, viewW, viewH) {
-    return computeDynamicZoom(state, viewW, viewH, -1);
+    return computeDynamicZoom(state, viewW, viewH, -1, CAMERA_CONFIG);
   }
 
   function computeCameraTarget(state, viewW, viewH, smoothedDensity) {
     const w = viewW || 1280;
     const h = viewH || 720;
-    const zoom = computeDynamicZoom(state, w, h, smoothedDensity);
+    const zoom = computeDynamicZoom(state, w, h, smoothedDensity, CAMERA_CONFIG);
     const halfW = (w * 0.5) / zoom;
     const halfH = (h * 0.5) / zoom;
 
@@ -5655,11 +5831,12 @@ html, body {
       const pDist = Math.hypot(px, py);
 
       // Elastic base tether: strong base framing near core, smoothly releases outward during perimeter sorties
-      const tetherWeight = lerp(0.76, 0.90, clamp((pDist - 220) / 520, 0, 1));
+      const la = CAMERA_CONFIG.lookAhead;
+      const tetherWeight = lerp(la.tetherNear, la.tetherFar, clamp((pDist - la.tetherStartDist) / la.tetherSpanDist, 0, 1));
       cx = px * tetherWeight;
       cy = py * tetherWeight;
 
-      // Aim + Dash directional look-ahead (55-85px)
+      // Aim + Dash directional look-ahead
       const isDashing = (p.dashTimer > 0) || (p.dashing === true);
       const vx = p.vx || 0;
       const vy = p.vy || 0;
@@ -5689,7 +5866,7 @@ html, body {
 
       const lMag = Math.hypot(lookX, lookY);
       if (lMag > 0.01) {
-        const lookDist = isDashing ? 85 : lerp(55, 74, clamp(lMag / 1.4, 0, 1));
+        const lookDist = isDashing ? la.dashDist : lerp(la.moveMinDist, la.moveMaxDist, clamp(lMag / 1.4, 0, 1));
         cx += (lookX / lMag) * lookDist;
         cy += (lookY / lMag) * lookDist;
       }
@@ -5702,11 +5879,11 @@ html, body {
       if (tr && tr.active && typeof tr.x === 'number' && typeof tr.y === 'number') {
         objX = tr.x;
         objY = tr.y;
-        objPull = 54;
+        objPull = la.trialPull;
       } else if (state.pacing && state.pacing.phase === 'telegraph' && state.pacing.telegraphTimer > 0) {
         objX = state.pacing.telegraphX || 0;
         objY = state.pacing.telegraphY || 0;
-        objPull = 44;
+        objPull = la.telegraphPull;
       }
       if (!isNaN(objX) && (objX !== 0 || objY !== 0)) {
         const odx = objX - px;
@@ -6631,8 +6808,8 @@ html, body {
       if (!ores || !ores.active) return;
       const oList = ores._meta && ores._meta.activeList;
       const oCount = oList ? (ores.count || 0) : (ores.max || ores.active.length);
-      // Slight visual scale compensation when zoomed out or on small mobile screens so ores stay effortless to spot
-      const zoomBoost = clamp(0.84 / Math.max(0.44, camZoom || 1), 1.0, 1.24);
+      const oreCfg = CAMERA_CONFIG.oreReadability;
+      const zoomBoost = clamp(oreCfg.refZoom / Math.max(oreCfg.minRefZoom, camZoom || 1), 1.0, oreCfg.maxScaleBoost);
 
       for (let k = 0; k < oCount; k++) {
         const i = oList ? oList[k] : k;
@@ -6643,7 +6820,7 @@ html, body {
 
         const shimmer = 0.72 + 0.28 * Math.sin(t * 4.5 + i * 1.7);
         const val = ores.val ? ores.val[i] : 5;
-        const sc = (val >= 15 ? 1.30 : 1.06) * zoomBoost;
+        const sc = (val >= oreCfg.richThreshold ? oreCfg.richScale : oreCfg.baseScale) * zoomBoost;
 
         queueGlow(R_CYAN, x, y, 30 * sc, 0.40 * shimmer);
 
@@ -9187,24 +9364,25 @@ html, body {
       vis.clock += dt;
       const t = (state && typeof state.time === 'number' && state.time > 0) ? state.time : vis.clock;
 
-      // Smooth live enemy density with asymmetric low-pass (zoom out promptly on swarm surge, breathe back slowly)
+      // Smooth live enemy density with asymmetric low-pass (driven by CAMERA_CONFIG.damping)
+      const dampCfg = CAMERA_CONFIG.damping;
       const stateSwitched = (state !== vis.lastStateRef);
       const rawEnemyCount = (state && state.enemies && typeof state.enemies.count === 'number')
         ? state.enemies.count : 0;
       if (!vis.camInit || stateSwitched) {
         vis.smoothedDensity = rawEnemyCount;
       } else {
-        const dRate = rawEnemyCount > vis.smoothedDensity ? 2.2 : 0.65;
+        const dRate = rawEnemyCount > vis.smoothedDensity ? dampCfg.densityRiseRate : dampCfg.densityFallRate;
         vis.smoothedDensity = lerp(vis.smoothedDensity, rawEnemyCount, 1 - Math.exp(-dRate * dt));
       }
 
-      // Multi-Anchor Elastic Camera with phase+density dynamic zoom & hysteresis
+      // Multi-Anchor Elastic Camera with config-driven phase+density dynamic zoom & hysteresis
       const targetCam = computeCameraTarget(state, w, h, vis.smoothedDensity);
       const viewportChanged = (w !== vis.lastViewW || h !== vis.lastViewH);
       vis.lastViewW = w;
       vis.lastViewH = h;
       if (!vis.camInit || stateSwitched || targetCam.isTitle ||
-          Math.hypot(targetCam.cx - vis.camX, targetCam.cy - vis.camY) > 420) {
+          Math.hypot(targetCam.cx - vis.camX, targetCam.cy - vis.camY) > dampCfg.snapDist) {
         vis.camX = targetCam.cx;
         vis.camY = targetCam.cy;
         vis.camZoom = targetCam.zoom;
@@ -9217,17 +9395,15 @@ html, body {
           vis.hasLastPlayer = false;
         }
       } else {
-        const dampPos = 1 - Math.exp(-7.8 * dt);
+        const dampPos = 1 - Math.exp(-dampCfg.posRate * dt);
         vis.camX = lerp(vis.camX, targetCam.cx, dampPos);
         vis.camY = lerp(vis.camY, targetCam.cy, dampPos);
         if (viewportChanged) {
           vis.camZoom = targetCam.zoom;
         } else {
           const zDiff = targetCam.zoom - vis.camZoom;
-          // Hysteresis deadband (0.008) prevents subtle zoom jitter when single bugs spawn/die
-          if (Math.abs(zDiff) > 0.008) {
-            // Pull back smoothly on threats (2.4/s), gently zoom back in during lulls (0.95/s)
-            const zRate = zDiff < 0 ? 2.4 : 0.95;
+          if (Math.abs(zDiff) > dampCfg.hysteresisBand) {
+            const zRate = zDiff < 0 ? dampCfg.zoomOutRate : dampCfg.zoomInRate;
             vis.camZoom = lerp(vis.camZoom, targetCam.zoom, 1 - Math.exp(-zRate * dt));
           }
         }
@@ -9305,7 +9481,10 @@ html, body {
 
   const FallenOutpostRender = {
     createRenderer,
-    screenToWorld: staticScreenToWorld
+    screenToWorld: staticScreenToWorld,
+    CAMERA_CONFIG,
+    CAMERA_CURVES,
+    configureCamera: function (patch) { return mergeCameraConfig(CAMERA_CONFIG, patch); }
   };
 
   if (typeof module !== 'undefined' && module.exports) {
@@ -11511,8 +11690,13 @@ html, body {
       '  </div>',
       '</footer>',
 
-      // Mobile floating virtual joystick + right thumb action pads
+      // Mobile floating virtual joystick + right thumb action pads + zoom fallback pill
       '<div class="vjoy-base hidden" id="vjoy-base"><div class="vjoy-knob" id="vjoy-knob"></div></div>',
+      '<div class="zoom-controls hidden" id="zoom-controls" data-ui-control="zoom" aria-label="视野缩放">',
+      '  <button class="zoom-btn" id="btn-zoom-in" type="button" title="放大视野 (+)">+</button>',
+      '  <button class="zoom-readout" id="btn-zoom-reset" type="button" title="重置自动视野 (0)">1.0×</button>',
+      '  <button class="zoom-btn" id="btn-zoom-out" type="button" title="拉远视野 (-)">−</button>',
+      '</div>',
       '<div class="touch-actions hidden" id="touch-actions">',
       '  <button class="touch-circle touch-dash" id="btn-touch-dash" type="button"><span>冲刺</span><small id="touch-dash-cd"></small></button>',
       '  <button class="touch-circle touch-overdrive" id="btn-touch-overdrive" type="button"><span>超载</span><small id="touch-od-cd"></small></button>',
@@ -11619,6 +11803,10 @@ html, body {
 
       vjoyBase: rootEl.querySelector('#vjoy-base'),
       vjoyKnob: rootEl.querySelector('#vjoy-knob'),
+      zoomControls: rootEl.querySelector('#zoom-controls'),
+      btnZoomIn: rootEl.querySelector('#btn-zoom-in'),
+      btnZoomReset: rootEl.querySelector('#btn-zoom-reset'),
+      btnZoomOut: rootEl.querySelector('#btn-zoom-out'),
       touchActions: rootEl.querySelector('#touch-actions'),
       btnTouchDash: rootEl.querySelector('#btn-touch-dash'),
       btnTouchOverdrive: rootEl.querySelector('#btn-touch-overdrive'),
@@ -11669,6 +11857,23 @@ html, body {
       e.stopPropagation();
       if (cb.onTogglePause) cb.onTogglePause();
     });
+
+    // Multi-touch safe +/- zoom buttons: fire on pointerdown without disturbing active left joystick
+    function bindZoomButton(btn, action) {
+      if (!btn) return;
+      btn.addEventListener('pointerdown', function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (cb.onZoomAction) cb.onZoomAction(action);
+      }, { passive: false });
+      btn.addEventListener('click', function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+      });
+    }
+    bindZoomButton(els.btnZoomIn, 'in');
+    bindZoomButton(els.btnZoomOut, 'out');
+    bindZoomButton(els.btnZoomReset, 'reset');
     els.btnResume.addEventListener('click', function () {
       if (cb.onTogglePause) cb.onTogglePause();
     });
@@ -12037,6 +12242,7 @@ html, body {
         els.hudTop.classList.toggle('hidden', isTitle);
         els.hudBottom.classList.toggle('hidden', isTitle || isEnd);
         els.touchActions.classList.toggle('hidden', isTitle || isEnd);
+        if (els.zoomControls) els.zoomControls.classList.toggle('hidden', isTitle || isEnd);
         els.endOverlay.classList.toggle('hidden', !isEnd);
         if (!isEnd) cache.endRendered = false;
       }
@@ -12323,11 +12529,22 @@ html, body {
       }
     }
 
+    function setZoomReadout(mult) {
+      if (!els.btnZoomReset) return;
+      const val = (typeof mult === 'number' && isFinite(mult)) ? mult : 1;
+      const txt = val.toFixed(1) + '×';
+      if (els.btnZoomReset.textContent !== txt) {
+        els.btnZoomReset.textContent = txt;
+      }
+      els.btnZoomReset.classList.toggle('is-custom', Math.abs(val - 1) > 0.03);
+    }
+
     return {
       update: update,
       setMutedUI: setMutedUI,
       setTouchMode: setTouchMode,
       setProfileUI: setProfileUI,
+      setZoomReadout: setZoomReadout,
       updateJoystick: updateJoystick,
       showToast: showToast,
       flashBuildButton: flashBuildButton,
@@ -13152,6 +13369,10 @@ html, body {
       vjoy.my = 0;
       rightAim.active = false;
       rightAim.pointerId = null;
+      touchPointers.clear();
+      pinch.active = false;
+      pinch.idA = null;
+      pinch.idB = null;
       if (ui && typeof ui.updateJoystick === 'function') {
         ui.updateJoystick(false);
       }
@@ -13184,9 +13405,67 @@ html, body {
       resetFeelTelemetry();
     }
 
+    // --- Config-driven User Zoom Fallback (+/- buttons, wheel, keys, multi-touch pinch) ---
+    const ZOOM_STORAGE_KEY = 'fallen_outpost_zoom_v1';
+    function getUserZoomCfg() {
+      return (Render && Render.CAMERA_CONFIG && Render.CAMERA_CONFIG.userZoom)
+        || { min: 0.65, max: 1.55, step: 0.14, wheelStep: 0.08, defaultMult: 1.0 };
+    }
+    let userZoomMult = getUserZoomCfg().defaultMult;
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const savedZoom = parseFloat(localStorage.getItem(ZOOM_STORAGE_KEY));
+        const zc = getUserZoomCfg();
+        if (isFinite(savedZoom) && savedZoom >= zc.min && savedZoom <= zc.max) {
+          userZoomMult = savedZoom;
+        }
+      }
+    } catch (_) {}
+
+    function applyUserZoom(nextMult, persist) {
+      const zc = getUserZoomCfg();
+      userZoomMult = Math.max(zc.min, Math.min(zc.max, Math.round(nextMult * 100) / 100));
+      if (state) {
+        if (!state.camera) state.camera = { x: 0, y: 0, zoom: userZoomMult };
+        else state.camera.zoom = userZoomMult;
+      }
+      if (ui && typeof ui.setZoomReadout === 'function') {
+        ui.setZoomReadout(userZoomMult);
+      }
+      if (persist !== false) {
+        try {
+          if (typeof localStorage !== 'undefined') {
+            localStorage.setItem(ZOOM_STORAGE_KEY, String(userZoomMult));
+          }
+        } catch (_) {}
+      }
+      return userZoomMult;
+    }
+
+    function handleZoomAction(action) {
+      const zc = getUserZoomCfg();
+      if (action === 'in') applyUserZoom(userZoomMult + zc.step);
+      else if (action === 'out') applyUserZoom(userZoomMult - zc.step);
+      else applyUserZoom(zc.defaultMult);
+    }
+
+    // Multi-touch canvas pointer tracking & non-conflicting pinch-to-zoom state
+    const touchPointers = new Map();
+    const pinch = {
+      active: false,
+      idA: null,
+      idB: null,
+      startDist: 1,
+      startZoom: 1
+    };
+
     const ui = UI.createUI(uiRoot, {
       onStart: function () {
         startNewGame();
+        applyUserZoom(userZoomMult, false);
+      },
+      onZoomAction: function (action) {
+        handleZoomAction(action);
       },
       onRestart: function () {
         startNewGame();
@@ -13282,6 +13561,15 @@ html, body {
       } else if (key >= '1' && key <= '5') {
         e.preventDefault();
         performQuickBuild(BUILD_KEYS[parseInt(key, 10) - 1]);
+      } else if (key === '+' || key === '=' || code === 'NumpadAdd') {
+        e.preventDefault();
+        handleZoomAction('in');
+      } else if (key === '-' || key === '_' || code === 'NumpadSubtract') {
+        e.preventDefault();
+        handleZoomAction('out');
+      } else if (key === '0' || code === 'Numpad0') {
+        e.preventDefault();
+        handleZoomAction('reset');
       }
     });
 
@@ -13299,6 +13587,14 @@ html, body {
       e.preventDefault();
     });
 
+    canvas.addEventListener('wheel', function (e) {
+      if (screen !== 'playing' || paused || getChoices(state)) return;
+      e.preventDefault();
+      const zc = getUserZoomCfg();
+      const dir = e.deltaY < 0 ? 1 : -1;
+      applyUserZoom(userZoomMult + dir * zc.wheelStep);
+    }, { passive: false });
+
     canvas.addEventListener('pointerdown', function (e) {
       audio.unlock();
       if (screen !== 'playing' || paused || getChoices(state)) return;
@@ -13309,10 +13605,45 @@ html, body {
           ui.setTouchMode(true);
         }
         e.preventDefault();
+        touchPointers.set(e.pointerId, { x: e.clientX, y: e.clientY, downAt: performance.now() });
+
+        // Detect simultaneous two-finger canvas gesture for pinch-to-zoom ONLY if joystick isn't actively dragged
+        if (touchPointers.size === 2 && !pinch.active) {
+          const entries = Array.from(touchPointers.entries());
+          const a = entries[0];
+          const b = entries[1];
+          const dtDown = Math.abs(a[1].downAt - b[1].downAt);
+          const vjoyMoved = vjoy.active && Math.hypot(vjoy.dx, vjoy.dy) >= 16;
+          if (!vjoyMoved && dtDown <= 280) {
+            const dist0 = Math.hypot(a[1].x - b[1].x, a[1].y - b[1].y);
+            if (dist0 >= 24) {
+              pinch.active = true;
+              pinch.idA = a[0];
+              pinch.idB = b[0];
+              pinch.startDist = dist0;
+              pinch.startZoom = userZoomMult;
+              // Release joystick & rightAim cleanly so pinch never causes accidental movement/shots
+              if (vjoy.active) {
+                vjoy.active = false;
+                vjoy.pointerId = null;
+                vjoy.dx = 0; vjoy.dy = 0; vjoy.mx = 0; vjoy.my = 0;
+                ui.updateJoystick(false);
+              }
+              if (rightAim.active) {
+                rightAim.active = false;
+                rightAim.pointerId = null;
+              }
+              return;
+            }
+          }
+        }
+        if (pinch.active) return;
+
         // Direct tap on a ground blueprint foundation builds/upgrades immediately
         if (renderer && typeof renderer.screenToWorld === 'function') {
           const wTap = renderer.screenToWorld(e.clientX, e.clientY, state, viewW, viewH);
           if (tryBuildOnGroundSlot(wTap.x, wTap.y)) {
+            touchPointers.delete(e.pointerId);
             return;
           }
         }
@@ -13354,6 +13685,22 @@ html, body {
 
     window.addEventListener('pointermove', function (e) {
       if (e.pointerType === 'touch') {
+        const tracked = touchPointers.get(e.pointerId);
+        if (tracked) {
+          tracked.x = e.clientX;
+          tracked.y = e.clientY;
+        }
+        if (pinch.active && (e.pointerId === pinch.idA || e.pointerId === pinch.idB)) {
+          const pa = touchPointers.get(pinch.idA);
+          const pb = touchPointers.get(pinch.idB);
+          if (pa && pb) {
+            const curDist = Math.hypot(pa.x - pb.x, pa.y - pb.y);
+            if (Math.abs(curDist - pinch.startDist) > 10) {
+              applyUserZoom(pinch.startZoom * (curDist / Math.max(24, pinch.startDist)), false);
+            }
+          }
+          return;
+        }
         if (vjoy.active && e.pointerId === vjoy.pointerId) {
           const rawDx = e.clientX - vjoy.originX;
           const rawDy = e.clientY - vjoy.originY;
@@ -13393,6 +13740,13 @@ html, body {
 
     function endPointer(e) {
       if (e.pointerType === 'touch') {
+        touchPointers.delete(e.pointerId);
+        if (pinch.active && (e.pointerId === pinch.idA || e.pointerId === pinch.idB)) {
+          pinch.active = false;
+          pinch.idA = null;
+          pinch.idB = null;
+          applyUserZoom(userZoomMult, true);
+        }
         if (vjoy.active && e.pointerId === vjoy.pointerId) {
           vjoy.active = false;
           vjoy.pointerId = null;
@@ -13703,6 +14057,10 @@ html, body {
 
         audio.update(state);
 
+        if (state) {
+          if (!state.camera) state.camera = { x: 0, y: 0, zoom: userZoomMult };
+          else state.camera.zoom = userZoomMult;
+        }
         if (renderer && typeof renderer.render === 'function') {
           renderer.render(state, viewW, viewH, dpr);
         }
@@ -13900,6 +14258,15 @@ html, body {
       getProfile: function () {
         return Object.assign({}, profile);
       },
+      getUserZoom: function () {
+        return userZoomMult;
+      },
+      setUserZoom: function (m) {
+        return applyUserZoom(m, true);
+      },
+      setCameraConfig: function (patch) {
+        return Render && typeof Render.configureCamera === 'function' ? Render.configureCamera(patch) : null;
+      },
       exportSaveCardPng: exportSaveCardPngBytes,
       importSaveFromPngBytes: importSaveFromPngBytes
     };
@@ -13907,6 +14274,7 @@ html, body {
     window.addEventListener('resize', handleResize);
     handleResize();
     initTitleBackdrop();
+    applyUserZoom(userZoomMult, false);
     ui.update(state, { screen: screen, paused: paused, sim: Sim });
     requestAnimationFrame(tick);
 
