@@ -1,0 +1,9 @@
+{
+  "name": "坠落前哨 FALLEN OUTPOST",
+  "short_name": "坠落前哨",
+  "start_url": "./",
+  "display": "fullscreen",
+  "orientation": "any",
+  "background_color": "#0b1118",
+  "theme_color": "#0b1118"
+}
