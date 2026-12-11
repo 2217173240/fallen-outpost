@@ -5558,28 +5558,84 @@ html, body {
   // 2. MULTI-ANCHOR ELASTIC CAMERA & PORTRAIT ZOOM MATH
   // ---------------------------------------------------------------------------
 
-  function computeBaseZoom(state, viewW, viewH) {
+  function computeDynamicZoom(state, viewW, viewH, smoothedDensity) {
     const w = viewW || 1280;
     const h = viewH || 720;
     const camZoomMult = (state && state.camera && typeof state.camera.zoom === 'number' && state.camera.zoom > 0)
       ? state.camera.zoom : 1;
+    const isPortrait = (w < 640 && w < h);
+    const isTitle = !state || state.phase === 'title' || state.mode === 'title' || state.status === 'title';
 
-    let baseZoom;
-    if (w < 640 && w < h) {
-      // Mobile portrait: widen horizontal world visibility (~440px half-width on 390px screens,
-      // smoothly rising toward ~0.62 on wider 540-639px viewports so outer defense ring is never clipped)
-      baseZoom = clamp(w / 875, 0.43, 0.64);
+    // Near (early manual scavenging & fighting) vs Far (late automated fortress & massive swarm)
+    let nearZoom;
+    let farZoom;
+    if (isPortrait) {
+      // On 390x844 mobile: starts zoomed IN (~0.78) so hero, bugs & blue ores are large and easy to pick up,
+      // then smoothly pulls back toward ~0.46 as outer-ring automation & swarm density expand.
+      nearZoom = clamp(w / 500, 0.72, 0.92);
+      farZoom = clamp(w / 860, 0.44, 0.62);
     } else {
       const minDim = Math.min(w, h);
-      baseZoom = clamp(minDim / 740, 0.56, 1.32);
+      nearZoom = clamp(minDim / 640, 0.76, 1.38);
+      farZoom = clamp(minDim / 880, 0.56, 1.04);
     }
-    return clamp(baseZoom * camZoomMult, 0.40, 1.35);
+
+    if (isTitle) {
+      const titleZoom = lerp(nearZoom, farZoom, 0.35);
+      return clamp(titleZoom * camZoomMult, 0.42, 1.40);
+    }
+
+    // Factor 1: Game stage & actual built-defense expansion (inner vs outer ring)
+    const t = (state && typeof state.time === 'number') ? state.time : 0;
+    const slots = (state && state.buildSlots) || null;
+    let builtCount = 0;
+    let outerBuilt = 0;
+    if (slots) {
+      for (let i = 0; i < slots.length; i++) {
+        const s = slots[i];
+        if (s && s.type) {
+          builtCount++;
+          if (s.ring === 1 || Math.hypot(s.x || 0, s.y || 0) > 230) outerBuilt++;
+        }
+      }
+    }
+    const baseTier = (state && state.base && state.base.tier) ? state.base.tier : 0;
+    const timeProg = clamp((t - 25) / 680, 0, 1);
+    const buildProg = clamp(builtCount / 8, 0, 1) * 0.55 + clamp(outerBuilt / 4, 0, 1) * 0.45;
+    const tierProg = clamp(baseTier / 4, 0, 1);
+    const stageProg = clamp(Math.max(buildProg * 0.78 + timeProg * 0.22, tierProg * 0.65), 0, 1);
+
+    // Factor 2: Live monster density (smoothed with asymmetric hysteresis to avoid jitter)
+    const rawEnemies = (state && state.enemies && typeof state.enemies.count === 'number')
+      ? state.enemies.count : 0;
+    const effEnemies = (typeof smoothedDensity === 'number' && smoothedDensity >= 0) ? smoothedDensity : rawEnemies;
+    const dNorm = clamp((effEnemies - 10) / 105, 0, 1);
+    const densityProg = dNorm * dNorm * (3 - 2 * dNorm); // smoothstep
+
+    // Factor 3: Active trial / telegraph / respite pacing bias
+    let pacingBias = 0;
+    const tr = state && state.trial;
+    if (tr && tr.active) {
+      pacingBias = 0.16;
+    } else if (state && state.pacing) {
+      if (state.pacing.phase === 'telegraph' && state.pacing.telegraphTimer > 0) pacingBias = 0.08;
+      else if (state.pacing.phase === 'respite' && state.pacing.respiteTimer > 0) pacingBias = -0.09;
+    }
+
+    // Combine smoothly: early game stays tightly zoomed-in for crisp manual combat & ore pickup
+    const zoomOutRatio = clamp(stageProg * 0.76 + densityProg * 0.28 + pacingBias, 0, 1);
+    const baseZoom = lerp(nearZoom, farZoom, zoomOutRatio);
+    return clamp(baseZoom * camZoomMult, 0.42, 1.42);
   }
 
-  function computeCameraTarget(state, viewW, viewH) {
+  function computeBaseZoom(state, viewW, viewH) {
+    return computeDynamicZoom(state, viewW, viewH, -1);
+  }
+
+  function computeCameraTarget(state, viewW, viewH, smoothedDensity) {
     const w = viewW || 1280;
     const h = viewH || 720;
-    const zoom = computeBaseZoom(state, w, h);
+    const zoom = computeDynamicZoom(state, w, h, smoothedDensity);
     const halfW = (w * 0.5) / zoom;
     const halfH = (h * 0.5) / zoom;
 
@@ -5757,6 +5813,7 @@ html, body {
       camX: 0,
       camY: -12,
       camZoom: 1,
+      smoothedDensity: 0,
       camInit: false,
       lastStateRef: null,
       lastViewW: 0,
@@ -6569,24 +6626,26 @@ html, body {
     // LAYER 3: Procedural Entities (Ores, Base Ship, Buildings, Enemies, Drones, Player)
     // -------------------------------------------------------------------------
 
-    function renderOres(state, minX, maxX, minY, maxY, t) {
+    function renderOres(state, minX, maxX, minY, maxY, t, camZoom) {
       const ores = state && state.ores;
       if (!ores || !ores.active) return;
       const oList = ores._meta && ores._meta.activeList;
       const oCount = oList ? (ores.count || 0) : (ores.max || ores.active.length);
+      // Slight visual scale compensation when zoomed out or on small mobile screens so ores stay effortless to spot
+      const zoomBoost = clamp(0.84 / Math.max(0.44, camZoom || 1), 1.0, 1.24);
 
       for (let k = 0; k < oCount; k++) {
         const i = oList ? oList[k] : k;
         if (!ores.active[i]) continue;
         const x = ores.x[i];
         const y = ores.y[i];
-        if (x + 24 < minX || x - 24 > maxX || y + 24 < minY || y - 24 > maxY) continue;
+        if (x + 28 < minX || x - 28 > maxX || y + 28 < minY || y - 28 > maxY) continue;
 
         const shimmer = 0.72 + 0.28 * Math.sin(t * 4.5 + i * 1.7);
         const val = ores.val ? ores.val[i] : 5;
-        const sc = val >= 15 ? 1.28 : 1.0;
+        const sc = (val >= 15 ? 1.30 : 1.06) * zoomBoost;
 
-        queueGlow(R_CYAN, x, y, 26 * sc, 0.34 * shimmer);
+        queueGlow(R_CYAN, x, y, 30 * sc, 0.40 * shimmer);
 
         ctx.save();
         ctx.translate(x, y);
@@ -9128,9 +9187,19 @@ html, body {
       vis.clock += dt;
       const t = (state && typeof state.time === 'number' && state.time > 0) ? state.time : vis.clock;
 
-      // Multi-Anchor Elastic Camera with smooth exponential damping
-      const targetCam = computeCameraTarget(state, w, h);
+      // Smooth live enemy density with asymmetric low-pass (zoom out promptly on swarm surge, breathe back slowly)
       const stateSwitched = (state !== vis.lastStateRef);
+      const rawEnemyCount = (state && state.enemies && typeof state.enemies.count === 'number')
+        ? state.enemies.count : 0;
+      if (!vis.camInit || stateSwitched) {
+        vis.smoothedDensity = rawEnemyCount;
+      } else {
+        const dRate = rawEnemyCount > vis.smoothedDensity ? 2.2 : 0.65;
+        vis.smoothedDensity = lerp(vis.smoothedDensity, rawEnemyCount, 1 - Math.exp(-dRate * dt));
+      }
+
+      // Multi-Anchor Elastic Camera with phase+density dynamic zoom & hysteresis
+      const targetCam = computeCameraTarget(state, w, h, vis.smoothedDensity);
       const viewportChanged = (w !== vis.lastViewW || h !== vis.lastViewH);
       vis.lastViewW = w;
       vis.lastViewH = h;
@@ -9149,10 +9218,19 @@ html, body {
         }
       } else {
         const dampPos = 1 - Math.exp(-7.8 * dt);
-        const dampZoom = 1 - Math.exp(-6.0 * dt);
         vis.camX = lerp(vis.camX, targetCam.cx, dampPos);
         vis.camY = lerp(vis.camY, targetCam.cy, dampPos);
-        vis.camZoom = viewportChanged ? targetCam.zoom : lerp(vis.camZoom, targetCam.zoom, dampZoom);
+        if (viewportChanged) {
+          vis.camZoom = targetCam.zoom;
+        } else {
+          const zDiff = targetCam.zoom - vis.camZoom;
+          // Hysteresis deadband (0.008) prevents subtle zoom jitter when single bugs spawn/die
+          if (Math.abs(zDiff) > 0.008) {
+            // Pull back smoothly on threats (2.4/s), gently zoom back in during lulls (0.95/s)
+            const zRate = zDiff < 0 ? 2.4 : 0.95;
+            vis.camZoom = lerp(vis.camZoom, targetCam.zoom, 1 - Math.exp(-zRate * dt));
+          }
+        }
       }
 
       const cam = {
@@ -9196,7 +9274,7 @@ html, body {
       renderLayer2SlotsAndShadows(state, minX, maxX, minY, maxY, t, w);
 
       // Layer 3: Solid entities (Ores, Base Ship, Buildings, DashBombs, 1000+ Enemies, 2.5D Drones, Player)
-      renderOres(state, minX, maxX, minY, maxY, t);
+      renderOres(state, minX, maxX, minY, maxY, t, cam.zoom);
       renderBaseShip(state, t, dt);
       renderBuildings(state, minX, maxX, minY, maxY, t);
       renderDashBombs(state, minX, maxX, minY, maxY, t);
@@ -12044,12 +12122,17 @@ html, body {
       const hpPct = Math.max(0, Math.min(100, (base.hp / Math.max(1, base.maxHp)) * 100));
       const shPct = base.maxShield > 0 ? Math.max(0, Math.min(100, (base.shield / base.maxShield) * 100)) : 0;
       const infusions = (base.coreInfusions || 0);
-      const baseLabel = '飞船核心 T' + (base.tier || 0) + (infusions > 0 ? (' · +' + (infusions * 4) + '%') : '');
+      const isNarrow = (typeof window !== 'undefined' && window.innerWidth <= 500);
+      const baseLabel = isNarrow
+        ? ('核心 T' + (base.tier || 0))
+        : ('飞船核心 T' + (base.tier || 0) + (infusions > 0 ? (' · +' + (infusions * 4) + '%') : ''));
       if (cache.baseLabel !== baseLabel) {
         cache.baseLabel = baseLabel;
         els.hudBaseLabel.textContent = baseLabel;
       }
-      const baseVal = Math.ceil(hpPct) + '%' + (shPct > 1 ? ' +' + Math.ceil(shPct) + '%盾' : '');
+      const baseVal = isNarrow
+        ? (Math.ceil(hpPct) + '%')
+        : (Math.ceil(hpPct) + '%' + (shPct > 1 ? ' +' + Math.ceil(shPct) + '%盾' : ''));
       if (cache.baseVal !== baseVal) {
         cache.baseVal = baseVal;
         els.hudBaseVal.textContent = baseVal;
